@@ -11,6 +11,10 @@ Huawei Watch 4 Pro'nun yuvarlak ekranı (466×466) için hazırlanmış, Xiaomi 
 - Doğru Xiaomi sunucusunu kendisi bulur; cihaz yeteneklerini miot-spec.org'dan okur
 - Saat tacı ile kaydırma
 
+## İndirme
+
+Hazır APK: [`apk/SaatAsistani-1.1.apk`](apk/SaatAsistani-1.1.apk)
+
 ## Derleme
 
 Gradle gerekmez; Android SDK (platform 35, build-tools 35) ve JDK yeterli.
