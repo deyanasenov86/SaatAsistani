@@ -1,0 +1,325 @@
+package com.deyan.evsaat;
+
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+/** Xiaomi bulut (Mi Home) istemcisi: QR / şifre ile giriş, cihaz listesi, MIoT komutları. */
+public class MiCloud {
+
+    public String userId = "", ssecurity = "", serviceToken = "", region = "de";
+    private final String deviceId;
+    private final String userAgent;
+    private final Map<String, String> loginCookies = new LinkedHashMap<>();
+
+    public static class NeedsVerification extends Exception {
+        public final String url;
+        NeedsVerification(String url) { super("Xiaomi ek doğrulama istiyor"); this.url = url; }
+    }
+
+    public MiCloud(String deviceId) {
+        this.deviceId = deviceId;
+        Random r = new SecureRandom();
+        StringBuilder a = new StringBuilder();
+        for (int i = 0; i < 13; i++) a.append((char) ('A' + r.nextInt(5)));
+        userAgent = "Android-7.1.1-1.0.0-ONEPLUS A3010-136-" + a + " APP/xiaomi.smarthome APPV/62830";
+    }
+
+    public boolean isLoggedIn() {
+        return !userId.isEmpty() && !ssecurity.isEmpty() && !serviceToken.isEmpty();
+    }
+
+    // ------------------------------------------------------------------ HTTP
+
+    static class Resp { int code; String body; String location; Map<String, List<String>> headers; }
+
+    private Resp http(String method, String url, String form, Map<String, String> headers, int readTimeoutMs) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setInstanceFollowRedirects(false);
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(readTimeoutMs);
+        c.setRequestMethod(method);
+        c.setRequestProperty("User-Agent", userAgent);
+        c.setRequestProperty("Accept-Encoding", "identity");
+        if (headers != null) for (Map.Entry<String, String> h : headers.entrySet()) c.setRequestProperty(h.getKey(), h.getValue());
+        if (form != null) {
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            OutputStream o = c.getOutputStream();
+            o.write(form.getBytes("UTF-8"));
+            o.close();
+        }
+        Resp r = new Resp();
+        r.code = c.getResponseCode();
+        r.headers = c.getHeaderFields();
+        r.location = c.getHeaderField("Location");
+        InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
+        r.body = in == null ? "" : readAll(in);
+        // çerezleri topla
+        for (Map.Entry<String, List<String>> e : r.headers.entrySet()) {
+            if (e.getKey() == null || !e.getKey().equalsIgnoreCase("Set-Cookie")) continue;
+            for (String v : e.getValue()) {
+                String kv = v.split(";", 2)[0];
+                int eq = kv.indexOf('=');
+                if (eq > 0) {
+                    String val = kv.substring(eq + 1).trim();
+                    if (!val.isEmpty() && !val.equals("EXPIRED")) loginCookies.put(kv.substring(0, eq).trim(), val);
+                }
+            }
+        }
+        c.disconnect();
+        return r;
+    }
+
+    static String readAll(InputStream in) throws Exception {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+        in.close();
+        return b.toString("UTF-8");
+    }
+
+    private String loginCookieHeader() {
+        StringBuilder s = new StringBuilder("sdkVersion=accountsdk-18.8.15; deviceId=" + deviceId);
+        for (Map.Entry<String, String> e : loginCookies.entrySet())
+            if (!e.getKey().equals("sdkVersion") && !e.getKey().equals("deviceId"))
+                s.append("; ").append(e.getKey()).append('=').append(e.getValue());
+        return s.toString();
+    }
+
+    private static JSONObject startJson(String body) throws Exception {
+        String b = body.replace("&&&START&&&", "").trim();
+        return new JSONObject(b);
+    }
+
+    private static String enc(String s) throws Exception { return URLEncoder.encode(s, "UTF-8"); }
+
+    // ------------------------------------------------------------------ GİRİŞ (QR)
+
+    public static class QrInfo { public String qrImageUrl, loginUrl, lp; public int timeout; }
+
+    public QrInfo qrStart() throws Exception {
+        loginCookies.clear();
+        String url = "https://account.xiaomi.com/longPolling/loginUrl?_qrsize=360"
+                + "&qs=" + enc("%3Fsid%3Dxiaomiio%26_json%3Dtrue")
+                + "&callback=" + enc("https://sts.api.io.mi.com/sts")
+                + "&_hasLogo=false&sid=xiaomiio&serviceParam=&_locale=tr_TR&_dc=" + System.currentTimeMillis();
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("Cookie", loginCookieHeader());
+        JSONObject j = startJson(http("GET", url, null, h, 20000).body);
+        QrInfo q = new QrInfo();
+        q.qrImageUrl = j.getString("qr");
+        q.loginUrl = j.optString("loginUrl");
+        q.lp = j.getString("lp");
+        q.timeout = j.optInt("timeout", 300);
+        return q;
+    }
+
+    /** QR okutulana kadar bekler. true = giriş tamam, false = zaman aşımı (tekrar çağrılabilir). */
+    public boolean qrWait(QrInfo q) throws Exception {
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("Cookie", loginCookieHeader());
+        Resp r;
+        try {
+            r = http("GET", q.lp, null, h, 60000);
+        } catch (java.net.SocketTimeoutException e) {
+            return false;
+        }
+        if (r.body == null || !r.body.contains("{")) return false;
+        JSONObject j = startJson(r.body);
+        if (!j.has("ssecurity")) return false;
+        finishLogin(j);
+        return true;
+    }
+
+    // ------------------------------------------------------------------ GİRİŞ (şifre)
+
+    public void passwordLogin(String user, String password) throws Exception {
+        loginCookies.clear();
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("Cookie", loginCookieHeader());
+        JSONObject s1 = startJson(http("GET", "https://account.xiaomi.com/pass/serviceLogin?sid=xiaomiio&_json=true", null, h, 20000).body);
+        String sign = s1.optString("_sign", "");
+
+        String form = "sid=xiaomiio"
+                + "&hash=" + md5Upper(password)
+                + "&callback=" + enc("https://sts.api.io.mi.com/sts")
+                + "&qs=" + enc("%3Fsid%3Dxiaomiio%26_json%3Dtrue")
+                + "&user=" + enc(user)
+                + "&_sign=" + enc(sign)
+                + "&_json=true";
+        h.put("Cookie", loginCookieHeader());
+        JSONObject s2 = startJson(http("POST", "https://account.xiaomi.com/pass/serviceLoginAuth2", form, h, 20000).body);
+        if (s2.has("notificationUrl") && !s2.isNull("notificationUrl") && s2.optString("ssecurity", "").isEmpty())
+            throw new NeedsVerification(s2.getString("notificationUrl"));
+        if (s2.optString("ssecurity", "").isEmpty()) {
+            int code = s2.optInt("code", -1);
+            if (code == 70016) throw new Exception("E-posta/telefon ya da şifre hatalı");
+            if (s2.has("captchaUrl") && !s2.isNull("captchaUrl")) throw new Exception("Xiaomi resim doğrulaması istiyor. QR ile giriş yapın.");
+            throw new Exception("Giriş reddedildi (kod " + code + ")");
+        }
+        finishLogin(s2);
+    }
+
+    private void finishLogin(JSONObject j) throws Exception {
+        ssecurity = j.getString("ssecurity");
+        userId = String.valueOf(j.get("userId"));
+        String loc = j.getString("location");
+        Map<String, String> h = new LinkedHashMap<>();
+        // yönlendirmeleri elle takip et, serviceToken çerezini yakala
+        for (int i = 0; i < 6 && loc != null; i++) {
+            h.put("Cookie", loginCookieHeader());
+            Resp r = http("GET", loc, null, h, 20000);
+            if (loginCookies.containsKey("serviceToken")) break;
+            loc = r.location;
+        }
+        serviceToken = loginCookies.containsKey("serviceToken") ? loginCookies.get("serviceToken") : "";
+        if (serviceToken.isEmpty()) throw new Exception("Oturum anahtarı alınamadı");
+    }
+
+    // ------------------------------------------------------------------ API (RC4 şifreli)
+
+    private String apiBase() {
+        return region.equals("cn") ? "https://api.io.mi.com/app" : "https://" + region + ".api.io.mi.com/app";
+    }
+
+    public JSONObject api(String path, String data) throws Exception {
+        byte[] rnd = new byte[8];
+        new SecureRandom().nextBytes(rnd);
+        long minutes = System.currentTimeMillis() / 60000L;
+        byte[] nb = new byte[12];
+        System.arraycopy(rnd, 0, nb, 0, 8);
+        nb[8] = (byte) (minutes >> 24); nb[9] = (byte) (minutes >> 16); nb[10] = (byte) (minutes >> 8); nb[11] = (byte) minutes;
+        String nonce = b64(nb);
+        byte[] sec = b64d(ssecurity);
+        byte[] cat = new byte[sec.length + nb.length];
+        System.arraycopy(sec, 0, cat, 0, sec.length);
+        System.arraycopy(nb, 0, cat, sec.length, nb.length);
+        String signedNonce = b64(sha("SHA-256", cat));
+
+        String hash = b64(sha("SHA-1", ("POST&" + path + "&data=" + data + "&" + signedNonce).getBytes("UTF-8")));
+        String encData = rc4b64(signedNonce, data);
+        String encHash = rc4b64(signedNonce, hash);
+        String signature = b64(sha("SHA-1", ("POST&" + path + "&data=" + encData + "&rc4_hash__=" + encHash + "&" + signedNonce).getBytes("UTF-8")));
+
+        String form = "data=" + enc(encData) + "&rc4_hash__=" + enc(encHash) + "&signature=" + enc(signature)
+                + "&ssecurity=" + enc(ssecurity) + "&_nonce=" + enc(nonce);
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("x-xiaomi-protocal-flag-cli", "PROTOCAL-HTTP2");
+        h.put("MIOT-ENCRYPT-ALGORITHM", "ENCRYPT-RC4");
+        h.put("Cookie", "userId=" + userId + "; yetAnotherServiceToken=" + serviceToken + "; serviceToken=" + serviceToken
+                + "; locale=tr_TR; timezone=GMT+03:00; is_daylight=0; dst_offset=0; channel=MI_APP_STORE");
+        Resp r = http("POST", apiBase() + path, form, h, 20000);
+        if (r.code == 401 || r.code == 403) throw new AuthError();
+        String body = r.body.trim();
+        JSONObject j;
+        if (body.startsWith("{")) j = new JSONObject(body);
+        else j = new JSONObject(rc4dec(signedNonce, body));
+        int code = j.optInt("code", 0);
+        if (code == 3 || code == -6 || code == 401) throw new AuthError();
+        if (code != 0) throw new Exception(j.optString("message", "Sunucu hatası " + code));
+        return j;
+    }
+
+    public static class AuthError extends Exception { AuthError() { super("Oturum süresi doldu"); } }
+
+    public JSONArray deviceList() throws Exception {
+        JSONObject j = api("/home/device_list", "{\"getVirtualModel\":false,\"getHuamiDevices\":0}");
+        JSONObject res = j.optJSONObject("result");
+        return res == null ? new JSONArray() : res.optJSONArray("list") == null ? new JSONArray() : res.getJSONArray("list");
+    }
+
+    public JSONArray getProps(JSONArray params) throws Exception {
+        JSONObject d = new JSONObject();
+        d.put("params", params);
+        JSONObject j = api("/miotspec/prop/get", d.toString());
+        return j.optJSONArray("result") == null ? new JSONArray() : j.getJSONArray("result");
+    }
+
+    public void setProp(String did, int siid, int piid, Object value) throws Exception {
+        JSONObject p = new JSONObject();
+        p.put("did", did); p.put("siid", siid); p.put("piid", piid); p.put("value", value);
+        JSONObject d = new JSONObject();
+        d.put("params", new JSONArray().put(p));
+        JSONObject j = api("/miotspec/prop/set", d.toString());
+        JSONArray res = j.optJSONArray("result");
+        if (res != null && res.length() > 0) {
+            int c = res.getJSONObject(0).optInt("code", 0);
+            if (c == -704042011) throw new Exception("Cihaz çevrimdışı");
+            if (c < 0) throw new Exception("Cihaz komutu reddetti (" + c + ")");
+        }
+    }
+
+    public void action(String did, int siid, int aiid) throws Exception {
+        JSONObject p = new JSONObject();
+        p.put("did", did); p.put("siid", siid); p.put("aiid", aiid); p.put("in", new JSONArray());
+        JSONObject d = new JSONObject();
+        d.put("params", p);
+        JSONObject j = api("/miotspec/action", d.toString());
+        JSONObject res = j.optJSONObject("result");
+        if (res != null) {
+            int c = res.optInt("code", 0);
+            if (c == -704042011) throw new Exception("Cihaz çevrimdışı");
+            if (c < 0) throw new Exception("Cihaz komutu reddetti (" + c + ")");
+        }
+    }
+
+    // ------------------------------------------------------------------ yardımcılar
+
+    static String b64(byte[] b) { return Base64.encodeToString(b, Base64.NO_WRAP); }
+    static byte[] b64d(String s) { return Base64.decode(s, Base64.DEFAULT); }
+
+    static byte[] sha(String alg, byte[] in) throws Exception { return MessageDigest.getInstance(alg).digest(in); }
+
+    static String md5Upper(String s) throws Exception {
+        byte[] d = MessageDigest.getInstance("MD5").digest(s.getBytes("UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        for (byte x : d) sb.append(String.format("%02X", x & 0xff));
+        return sb.toString();
+    }
+
+    /** RC4, ilk 1024 bayt atılarak (Xiaomi biçimi). */
+    static byte[] rc4(byte[] key, byte[] data) {
+        int[] S = new int[256];
+        for (int i = 0; i < 256; i++) S[i] = i;
+        for (int i = 0, j = 0; i < 256; i++) {
+            j = (j + S[i] + (key[i % key.length] & 0xff)) & 0xff;
+            int t = S[i]; S[i] = S[j]; S[j] = t;
+        }
+        int i = 0, j = 0;
+        for (int k = 0; k < 1024; k++) {
+            i = (i + 1) & 0xff; j = (j + S[i]) & 0xff;
+            int t = S[i]; S[i] = S[j]; S[j] = t;
+        }
+        byte[] out = new byte[data.length];
+        for (int k = 0; k < data.length; k++) {
+            i = (i + 1) & 0xff; j = (j + S[i]) & 0xff;
+            int t = S[i]; S[i] = S[j]; S[j] = t;
+            out[k] = (byte) (data[k] ^ S[(S[i] + S[j]) & 0xff]);
+        }
+        return out;
+    }
+
+    static String rc4b64(String signedNonce, String plain) throws Exception {
+        return b64(rc4(b64d(signedNonce), plain.getBytes("UTF-8")));
+    }
+
+    static String rc4dec(String signedNonce, String b64) throws Exception {
+        return new String(rc4(b64d(signedNonce), b64d(b64)), "UTF-8");
+    }
+}
