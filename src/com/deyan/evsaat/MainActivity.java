@@ -344,7 +344,55 @@ public class MainActivity extends Activity {
                     prefs.edit().putString("user", us).putString("pass", pw).apply();
                     afterLogin(myGen);
                 } catch (MiCloud.NeedsVerification nv) {
-                    ui.post(() -> { status.setTextColor(AMBER); status.setText("Xiaomi ek doğrulama istiyor. QR ile bağlanın."); });
+                    prefs.edit().putString("user", us).putString("pass", pw).apply();
+                    ui.post(() -> { status.setTextColor(SUB); status.setText("Doğrulama kodu gönderiliyor…"); });
+                    try {
+                        final String where = cloud.start2fa(nv.url);
+                        ui.post(() -> { if (gen == myGen) showCode(where, us); });
+                    } catch (Exception e2) {
+                        ui.post(() -> { status.setTextColor(RED); status.setText(e2.getMessage()); });
+                    }
+                } catch (Exception e) {
+                    ui.post(() -> { status.setTextColor(RED); status.setText(e.getMessage()); });
+                }
+            });
+        });
+    }
+
+    /** Xiaomi'nin gönderdiği doğrulama kodunu girme ekranı. */
+    void showCode(String where, final String user) {
+        LinearLayout col = column();
+        col.setPadding(0, px(70), 0, px(120));
+        col.addView(text("Doğrulama kodu", 28, TXT, true), lp(-2, -2, 0));
+        TextView info = text(where.equals("phone") ? "Telefonuna SMS ile kod gönderildi" : "E-postana kod gönderildi\n(" + user + ")", 18, SUB, false);
+        info.setPadding(px(60), 0, px(60), 0);
+        col.addView(info, lp(-1, -2, 8));
+        final EditText code = field("6 haneli kod", false);
+        code.setInputType(InputType.TYPE_CLASS_NUMBER);
+        code.setGravity(Gravity.CENTER);
+        code.setTextSize(TypedValue.COMPLEX_UNIT_PX, 30 * u);
+        col.addView(code, lp(px(260), px(72), 14));
+        final TextView status = text("", 19, AMBER, false);
+        status.setPadding(px(60), 0, px(60), 0);
+        col.addView(status, lp(-1, -2, 10));
+        View go = pill("Onayla", null, ORANGE, 0xFF000000, 260, null);
+        col.addView(go, lp(px(260), px(68), 10));
+        TextView back = text("Geri", 18, 0xFF6C6C70, false);
+        back.setPadding(px(20), px(14), px(20), px(14));
+        back.setOnClickListener(v -> showPassword());
+        col.addView(back, lp(-2, -2, 8));
+        setScrollScreen("password", col);
+        final int myGen = gen;
+        go.setOnClickListener(v -> {
+            final String c = code.getText().toString().trim();
+            if (c.length() < 4) { status.setText("Kodu girin"); return; }
+            status.setTextColor(SUB);
+            status.setText("Doğrulanıyor…");
+            bg(() -> {
+                try {
+                    cloud.finish2fa(c);
+                    ui.post(() -> { status.setTextColor(GREEN); status.setText("Bağlandı ✓"); });
+                    afterLogin(myGen);
                 } catch (Exception e) {
                     ui.post(() -> { status.setTextColor(RED); status.setText(e.getMessage()); });
                 }

@@ -176,6 +176,125 @@ public class MiCloud {
         finishLogin(s2);
     }
 
+    // ------------------------------------------------------------------ İKİ ADIMLI DOĞRULAMA (e-posta / SMS kodu)
+
+    private String tfaContext = "";
+    private int tfaFlag = 8; // 8 = e-posta, 4 = telefon
+
+    private static String abs(String base, String loc) throws Exception {
+        return new URL(new URL(base), loc).toString();
+    }
+
+    private Map<String, String> hdr() {
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("Cookie", loginCookieHeader());
+        return h;
+    }
+
+    /** Yönlendirmeleri elle takip ederek GET (çerezleri toplar). */
+    private Resp getFollow(String url) throws Exception {
+        Resp r = null;
+        for (int i = 0; i < 10 && url != null; i++) {
+            r = http("GET", url, null, hdr(), 20000);
+            if (r.code >= 300 && r.code < 400 && r.location != null) url = abs(url, r.location);
+            else break;
+        }
+        return r;
+    }
+
+    private static String queryParam(String url, String name) throws Exception {
+        String q = new URL(url).getQuery();
+        if (q == null) return "";
+        for (String kv : q.split("&")) {
+            int e = kv.indexOf('=');
+            if (e > 0 && kv.substring(0, e).equals(name)) return java.net.URLDecoder.decode(kv.substring(e + 1), "UTF-8");
+        }
+        return "";
+    }
+
+    /** Doğrulama kodunu gönderir. Dönen değer: "email" ya da "phone". */
+    public String start2fa(String notificationUrl) throws Exception {
+        getFollow(notificationUrl);
+        tfaContext = queryParam(notificationUrl, "context");
+        String ctx = enc(tfaContext);
+        getFollow("https://account.xiaomi.com/identity/list?sid=xiaomiio&context=" + ctx + "&_locale=tr_TR");
+        String[][] ways = {{"sendEmailTicket", "8", "email"}, {"sendPhoneTicket", "4", "phone"}};
+        String lastErr = "Kod gönderilemedi";
+        for (String[] w : ways) {
+            String url = "https://account.xiaomi.com/identity/auth/" + w[0] + "?_dc=" + System.currentTimeMillis()
+                    + "&sid=xiaomiio&context=" + ctx + "&mask=0&_locale=tr_TR";
+            String ick = loginCookies.containsKey("ick") ? loginCookies.get("ick") : "";
+            Resp r = http("POST", url, "retry=0&icode=&_json=true&ick=" + enc(ick), hdr(), 20000);
+            try {
+                JSONObject j = startJson(r.body);
+                int code = j.optInt("code", -1);
+                if (code == 0) { tfaFlag = Integer.parseInt(w[1]); return w[2]; }
+                if (code == 70022) throw new Exception("Çok fazla deneme. Biraz bekleyip tekrar deneyin.");
+                lastErr = j.optString("tips", j.optString("description", lastErr));
+            } catch (org.json.JSONException ignored) { }
+        }
+        throw new Exception(lastErr);
+    }
+
+    /** Kullanıcının girdiği kodu doğrular ve oturumu tamamlar. */
+    public void finish2fa(String code) throws Exception {
+        String ctx = enc(tfaContext);
+        String ick = loginCookies.containsKey("ick") ? loginCookies.get("ick") : "";
+        String verify = tfaFlag == 4 ? "verifyPhone" : "verifyEmail";
+        String url = "https://account.xiaomi.com/identity/auth/" + verify + "?_flag=" + tfaFlag
+                + "&_json=true&sid=xiaomiio&context=" + ctx + "&mask=0&_locale=tr_TR";
+        Resp r = http("POST", url, "_flag=" + tfaFlag + "&ticket=" + enc(code.trim()) + "&trust=true&_json=true&ick=" + enc(ick), hdr(), 20000);
+        String finish = null;
+        try {
+            JSONObject j = startJson(r.body);
+            int c = j.optInt("code", 0);
+            if (c != 0) throw new Exception(c == 70014 ? "Kod hatalı" : j.optString("tips", "Kod doğrulanamadı (" + c + ")"));
+            finish = j.optString("location", null);
+        } catch (org.json.JSONException je) {
+            finish = r.location;
+            if (finish == null && r.body != null) {
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("https://account\\.xiaomi\\.com/identity/result/check\\?[^\"']+").matcher(r.body);
+                if (m.find()) finish = m.group();
+            }
+        }
+        if (finish == null || finish.isEmpty()) {
+            String chk = "https://account.xiaomi.com/identity/result/check?sid=xiaomiio&context=" + ctx + "&_locale=tr_TR";
+            Resp r0 = http("GET", chk, null, hdr(), 20000);
+            if (r0.location != null) finish = abs(chk, r0.location);
+        }
+        if (finish == null || finish.isEmpty()) throw new Exception("Doğrulama tamamlanamadı");
+
+        String endUrl = finish;
+        if (finish.contains("identity/result/check")) {
+            Resp r1 = http("GET", finish, null, hdr(), 20000);
+            endUrl = r1.location != null ? abs(finish, r1.location) : null;
+        }
+        if (endUrl == null) throw new Exception("Doğrulama tamamlanamadı (adım 2)");
+
+        Resp e = http("GET", endUrl, null, hdr(), 20000);
+        if (e.code == 200 && e.body != null && e.body.contains("Tips")) e = http("GET", endUrl, null, hdr(), 20000);
+        String prag = null;
+        for (Map.Entry<String, List<String>> h : e.headers.entrySet())
+            if (h.getKey() != null && h.getKey().equalsIgnoreCase("extension-pragma") && !h.getValue().isEmpty()) prag = h.getValue().get(0);
+        if (prag != null) {
+            JSONObject pj = new JSONObject(prag);
+            if (pj.optString("ssecurity", "").length() > 4) ssecurity = pj.getString("ssecurity");
+        }
+        if (ssecurity.isEmpty()) throw new Exception("Güvenlik anahtarı alınamadı");
+
+        String sts = e.location != null ? abs(endUrl, e.location) : null;
+        if (sts == null && e.body != null) {
+            int i = e.body.indexOf("https://sts.api.io.mi.com/sts");
+            if (i >= 0) { int end = e.body.indexOf('"', i); sts = e.body.substring(i, end > i ? end : Math.min(e.body.length(), i + 300)).replace("\\u0026", "&").replace("&amp;", "&"); }
+        }
+        if (sts == null) throw new Exception("Oturum adresi alınamadı");
+        getFollow(sts);
+        serviceToken = loginCookies.containsKey("serviceToken") ? loginCookies.get("serviceToken") : "";
+        if (serviceToken.isEmpty()) throw new Exception("Oturum anahtarı alınamadı");
+        if (loginCookies.containsKey("userId")) userId = loginCookies.get("userId");
+        if (userId == null || userId.isEmpty()) throw new Exception("Kullanıcı kimliği alınamadı");
+    }
+
     private void finishLogin(JSONObject j) throws Exception {
         ssecurity = j.getString("ssecurity");
         userId = String.valueOf(j.get("userId"));
