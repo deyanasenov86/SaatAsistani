@@ -120,6 +120,7 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if (screen.equals("camimg") && current != null) { showCamera(current, false); return; }
         if (screen.equals("vacuum") || screen.equals("camera")) { showHome(); return; }
         if (screen.equals("qr") || screen.equals("password")) { showWelcome(null); return; }
         super.onBackPressed();
@@ -798,9 +799,10 @@ public class MainActivity extends Activity {
         if (d.motS > 0) col.addView(toggleRow("Hareket algılama", Boolean.TRUE.equals(d.motion) ? "Açık" : "Kapalı", Boolean.TRUE.equals(d.motion),
                 v -> { if (d.online) toggle(d, d.motS, d.motP, !Boolean.TRUE.equals(d.motion), false); }), lp(px(370), px(90), 10));
 
-        TextView note = text("Canlı görüntü için telefonda Xiaomi Home'u açın", 17, 0xFF6C6C70, false);
+        addCameraEvents(col, d);
+        TextView note = text("Canlı görüntü saatte yok, telefonda Xiaomi Home'u açın", 17, 0xFF6C6C70, false);
         note.setPadding(px(70), 0, px(70), 0);
-        col.addView(note, lp(-1, -2, 16));
+        col.addView(note, lp(-1, -2, 18));
 
         int keep = (refresh && scroller != null) ? scroller.getScrollY() : 0;
         if (!screen.equals("camera")) gen++;
@@ -815,6 +817,151 @@ public class MainActivity extends Activity {
         final int y = keep;
         sv.post(() -> sv.scrollTo(0, y));
         scheduleRefresh();
+    }
+
+    // ---------------------------------------------------------------- kamera hareket fotoğrafları
+
+    final java.util.Map<String, List<MiCloud.CamEvent>> camEvents = new java.util.HashMap<>();
+    final java.util.Map<String, Bitmap> camImgs = new java.util.HashMap<>();
+    final Set<String> camImgLoading = new HashSet<>();
+    final java.util.Map<String, String> camErr = new java.util.HashMap<>();
+    final Set<String> camLoading = new HashSet<>();
+
+    static String eventTr(String t) {
+        String s = t == null ? "" : t.toLowerCase();
+        if (s.contains("people") || s.contains("human") || s.contains("person")) return "İnsan algılandı";
+        if (s.contains("face")) return "Yüz algılandı";
+        if (s.contains("cry")) return "Bebek ağlaması";
+        if (s.contains("pet")) return "Evcil hayvan";
+        if (s.contains("sound") || s.contains("noise")) return "Ses algılandı";
+        return "Hareket algılandı";
+    }
+
+    String whenTr(long ms) {
+        java.util.Calendar now = java.util.Calendar.getInstance(), c = java.util.Calendar.getInstance();
+        c.setTimeInMillis(ms);
+        String hm = new SimpleDateFormat("HH:mm", Locale.getDefault()).format(new Date(ms));
+        if (now.get(java.util.Calendar.YEAR) == c.get(java.util.Calendar.YEAR) && now.get(java.util.Calendar.DAY_OF_YEAR) == c.get(java.util.Calendar.DAY_OF_YEAR)) return "Bugün " + hm;
+        now.add(java.util.Calendar.DAY_OF_YEAR, -1);
+        if (now.get(java.util.Calendar.YEAR) == c.get(java.util.Calendar.YEAR) && now.get(java.util.Calendar.DAY_OF_YEAR) == c.get(java.util.Calendar.DAY_OF_YEAR)) return "Dün " + hm;
+        return new SimpleDateFormat("dd.MM  HH:mm", Locale.getDefault()).format(new Date(ms));
+    }
+
+    void addCameraEvents(LinearLayout col, final Spec.Dev d) {
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(text("Son hareketler", 23, TXT, true));
+        TextView rf = text("  Yenile", 19, PURPLE, false);
+        rf.setPadding(px(12), px(10), px(12), px(10));
+        rf.setOnClickListener(v -> { camEvents.remove(d.did); camErr.remove(d.did); loadCamEvents(d); showCamera(d, true); });
+        head.addView(rf);
+        col.addView(head, lp(-2, -2, 22));
+
+        List<MiCloud.CamEvent> evs = camEvents.get(d.did);
+        if (evs == null && !camLoading.contains(d.did) && !camErr.containsKey(d.did)) loadCamEvents(d);
+        if (camErr.containsKey(d.did)) {
+            TextView e = text(camErr.get(d.did), 18, RED, false);
+            e.setPadding(px(60), 0, px(60), 0);
+            col.addView(e, lp(-1, -2, 8));
+            return;
+        }
+        if (evs == null) {
+            col.addView(new ProgressBar(this), lp(px(50), px(50), 10));
+            return;
+        }
+        if (evs.isEmpty()) {
+            TextView e = text("Son 7 günde kayıtlı hareket yok", 18, SUB, false);
+            e.setPadding(px(60), 0, px(60), 0);
+            col.addView(e, lp(-1, -2, 8));
+            return;
+        }
+        int n = Math.min(evs.size(), 8);
+        for (int i = 0; i < n; i++) {
+            final MiCloud.CamEvent ev = evs.get(i);
+            col.addView(text(whenTr(ev.time) + "  ·  " + eventTr(ev.type), 18, SUB, false), lp(-2, -2, 14));
+            FrameLayout box = new FrameLayout(this);
+            box.setBackground(round(CARD, 22));
+            box.setClipToOutline(true);
+            Bitmap bm = camImgs.get(ev.fileId);
+            if (bm != null) {
+                ImageView iv = new ImageView(this);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                iv.setImageBitmap(bm);
+                box.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+                box.setOnClickListener(v -> showCamImage(d, ev));
+            } else {
+                box.addView(new ProgressBar(this), new FrameLayout.LayoutParams(px(44), px(44), Gravity.CENTER));
+                loadCamImage(d, ev);
+            }
+            col.addView(box, lp(px(330), px(186), 6));
+        }
+    }
+
+    void loadCamEvents(final Spec.Dev d) {
+        if (camLoading.contains(d.did)) return;
+        camLoading.add(d.did);
+        bg(() -> {
+            try {
+                final List<MiCloud.CamEvent> evs = cloud.cameraEvents(d.did, d.model, 10);
+                ui.post(() -> { camLoading.remove(d.did); camEvents.put(d.did, evs); if (screen.equals("camera") && current != null && current.did.equals(d.did)) showCamera(current, true); });
+            } catch (Exception e) {
+                final String m = (e instanceof MiCloud.AuthError) ? "Oturum süresi doldu" : "Kayıtlar alınamadı: " + e.getMessage();
+                ui.post(() -> { camLoading.remove(d.did); camErr.put(d.did, m); if (screen.equals("camera") && current != null && current.did.equals(d.did)) showCamera(current, true); });
+            }
+        });
+    }
+
+    static Bitmap decodeScaled(byte[] b, int maxW) {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(b, 0, b.length, o);
+        int s = 1;
+        while (o.outWidth / (s * 2) >= maxW) s *= 2;
+        BitmapFactory.Options o2 = new BitmapFactory.Options();
+        o2.inSampleSize = s;
+        return BitmapFactory.decodeByteArray(b, 0, b.length, o2);
+    }
+
+    void loadCamImage(final Spec.Dev d, final MiCloud.CamEvent ev) {
+        if (camImgLoading.contains(ev.fileId)) return;
+        camImgLoading.add(ev.fileId);
+        bg(() -> {
+            Bitmap bm = null;
+            try { bm = decodeScaled(cloud.cameraImage(d.did, ev), Math.max(W, 640)); } catch (Exception ignored) { }
+            final Bitmap fb = bm;
+            ui.post(() -> {
+                if (fb != null) camImgs.put(ev.fileId, fb);
+                if (fb != null && screen.equals("camera") && current != null && current.did.equals(d.did)) showCamera(current, true);
+            });
+        });
+    }
+
+    /** Fotoğrafı tam ekran göster. */
+    void showCamImage(final Spec.Dev d, MiCloud.CamEvent ev) {
+        current = d;
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(BG);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageBitmap(camImgs.get(ev.fileId));
+        root.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+        TextView t = text(whenTr(ev.time), 20, TXT, true);
+        t.setShadowLayer(6, 0, 0, 0xFF000000);
+        root.addView(t, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        ((FrameLayout.LayoutParams) t.getLayoutParams()).topMargin = px(40);
+        TextView close = text("Kapat", 20, TXT, true);
+        close.setBackground(round(0xCC2C2C2E, 30));
+        close.setPadding(px(28), px(12), px(28), px(12));
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        cp.bottomMargin = px(36);
+        root.addView(close, cp);
+        root.setOnClickListener(v -> showCamera(d, false));
+        close.setOnClickListener(v -> showCamera(d, false));
+        gen++;
+        screen = "camimg";
+        scroller = null;
+        setContentView(root);
     }
 
     View toggleRow(String title, String sub, boolean on, View.OnClickListener click) {

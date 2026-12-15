@@ -6,14 +6,14 @@ Huawei Watch 4 Pro'nun yuvarlak ekranı (466×466) için hazırlanmış, Xiaomi 
 
 - Lamba, priz ve akıllı anahtarları aç/kapat, "Tüm ışıkları kapat" düğmesi
 - Robot süpürge: başlat, duraklat, durdur, şarja gönder, "Neredesin?", pil halkası ve Türkçe durum
-- Kamera: açık / uyku modu, hareket algılama (canlı görüntü yok)
+- Kamera: açık / uyku modu, hareket algılama, son 7 günün hareket fotoğrafları (canlı görüntü yok)
 - QR kod ile giriş (Redmi: Ayarlar › Xiaomi Hesabı › QR tara) veya e-posta/şifre; Xiaomi doğrulama kodu isterse saatte kod girilir
 - Doğru Xiaomi sunucusunu kendisi bulur; cihaz yeteneklerini miot-spec.org'dan okur
 - Saat tacı ile kaydırma
 
 ## İndirme
 
-Hazır APK: [`apk/SaatAsistani-1.2.apk`](apk/SaatAsistani-1.2.apk)
+Hazır APK: [`apk/SaatAsistani-1.3.apk`](apk/SaatAsistani-1.3.apk)
 
 ## Derleme
 

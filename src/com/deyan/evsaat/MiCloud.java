@@ -357,6 +357,123 @@ public class MiCloud {
 
     public static class AuthError extends Exception { AuthError() { super("Oturum süresi doldu"); } }
 
+    // ------------------------------------------------------------------ KAMERA (bulut hareket kayıtları)
+
+    private String hostUrl(String host, String path) {
+        String h = region.equals("cn") ? host : region + "." + host;
+        return "https://" + h + path;
+    }
+
+    private static class Signed { String query; String signedNonce; }
+
+    /** GET için RC4 imzalı sorgu dizesi üretir. path: /app/ öneki olmadan imzalanan yol. */
+    private Signed signGet(String signPath, String data) throws Exception {
+        byte[] rnd = new byte[8];
+        new SecureRandom().nextBytes(rnd);
+        long minutes = System.currentTimeMillis() / 60000L;
+        byte[] nb = new byte[12];
+        System.arraycopy(rnd, 0, nb, 0, 8);
+        nb[8] = (byte) (minutes >> 24); nb[9] = (byte) (minutes >> 16); nb[10] = (byte) (minutes >> 8); nb[11] = (byte) minutes;
+        String nonce = b64(nb);
+        byte[] sec = b64d(ssecurity);
+        byte[] cat = new byte[sec.length + nb.length];
+        System.arraycopy(sec, 0, cat, 0, sec.length);
+        System.arraycopy(nb, 0, cat, sec.length, nb.length);
+        String signedNonce = b64(sha("SHA-256", cat));
+        String hash = b64(sha("SHA-1", ("GET&" + signPath + "&data=" + data + "&" + signedNonce).getBytes("UTF-8")));
+        String encData = rc4b64(signedNonce, data);
+        String encHash = rc4b64(signedNonce, hash);
+        String signature = b64(sha("SHA-1", ("GET&" + signPath + "&data=" + encData + "&rc4_hash__=" + encHash + "&" + signedNonce).getBytes("UTF-8")));
+        Signed s = new Signed();
+        s.signedNonce = signedNonce;
+        s.query = "data=" + enc(encData) + "&rc4_hash__=" + enc(encHash) + "&signature=" + enc(signature)
+                + "&ssecurity=" + enc(ssecurity) + "&_nonce=" + enc(nonce);
+        return s;
+    }
+
+    private HttpURLConnection openApiGet(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(30000);
+        c.setRequestProperty("User-Agent", userAgent);
+        c.setRequestProperty("Accept-Encoding", "identity");
+        c.setRequestProperty("x-xiaomi-protocal-flag-cli", "PROTOCAL-HTTP2");
+        c.setRequestProperty("MIOT-ENCRYPT-ALGORITHM", "ENCRYPT-RC4");
+        c.setRequestProperty("Cookie", "userId=" + userId + "; yetAnotherServiceToken=" + serviceToken + "; serviceToken=" + serviceToken
+                + "; locale=tr_TR; timezone=GMT+03:00; is_daylight=0; dst_offset=0; channel=MI_APP_STORE");
+        return c;
+    }
+
+    public static class CamEvent { public String fileId, imgStoreId, type; public long time; }
+
+    /** Kameranın buluttaki son hareket olayları (en yeni önce). */
+    public List<CamEvent> cameraEvents(String did, String model, int limit) throws Exception {
+        JSONObject d = new JSONObject();
+        d.put("did", did); d.put("model", model); d.put("doorBell", false); d.put("eventType", "Default");
+        d.put("needMerge", true); d.put("sortType", "DESC"); d.put("region", region.toUpperCase());
+        d.put("language", "tr_TR"); d.put("beginTime", System.currentTimeMillis() - 7L * 24 * 3600 * 1000);
+        d.put("endTime", System.currentTimeMillis() + 999); d.put("limit", limit);
+        String path = "/common/app/get/eventlist";
+        Signed s = signGet(path, d.toString());
+        HttpURLConnection c = openApiGet(hostUrl("business.smartcamera.api.io.mi.com", path) + "?" + s.query);
+        int code = c.getResponseCode();
+        if (code == 401 || code == 403) throw new AuthError();
+        InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        String body = in == null ? "" : readAll(in).trim();
+        c.disconnect();
+        JSONObject j = body.startsWith("{") ? new JSONObject(body) : new JSONObject(rc4dec(s.signedNonce, body));
+        int rc = j.optInt("code", 0);
+        if (rc == 3) throw new AuthError();
+        if (rc != 0) throw new Exception(j.optString("message", "Kamera kayıtları alınamadı (" + rc + ")"));
+        List<CamEvent> out = new java.util.ArrayList<>();
+        JSONObject data = j.optJSONObject("data");
+        JSONArray arr = data == null ? null : data.optJSONArray("thirdPartPlayUnits");
+        if (arr == null && data != null) arr = data.optJSONArray("playUnits");
+        if (arr != null) for (int i = 0; i < arr.length(); i++) {
+            JSONObject e = arr.getJSONObject(i);
+            CamEvent ev = new CamEvent();
+            ev.fileId = e.optString("fileId");
+            ev.imgStoreId = e.optString("imgStoreId");
+            ev.type = e.optString("eventType", "");
+            ev.time = e.optLong("createTime", 0);
+            if (!ev.fileId.isEmpty() && !ev.imgStoreId.isEmpty()) out.add(ev);
+        }
+        return out;
+    }
+
+    /** Olay fotoğrafını indirir ve şifresini çözer (JPEG baytları). */
+    public byte[] cameraImage(String did, CamEvent ev) throws Exception {
+        byte[] iv = new byte[16];
+        new SecureRandom().nextBytes(iv);
+        JSONObject d = new JSONObject();
+        d.put("did", did); d.put("fileId", ev.fileId); d.put("stoId", ev.imgStoreId); d.put("segmentIv", b64(iv));
+        String path = "/miot/camera/app/v1/img";
+        Signed s = signGet(path, d.toString());
+        HttpURLConnection c = openApiGet(hostUrl("processor.smartcamera.api.io.mi.com", path) + "?" + s.query);
+        int code = c.getResponseCode();
+        if (code == 401 || code == 403) throw new AuthError();
+        InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while (in != null && (n = in.read(buf)) > 0) b.write(buf, 0, n);
+        if (in != null) in.close();
+        c.disconnect();
+        byte[] raw = b.toByteArray();
+        if (raw.length > 2 && (raw[0] & 0xff) == 0xFF && (raw[1] & 0xff) == 0xD8) return raw; // zaten JPEG
+        byte[] key = b64d(ssecurity);
+        try {
+            javax.crypto.Cipher ci = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
+            ci.init(javax.crypto.Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"), new javax.crypto.spec.IvParameterSpec(iv));
+            return ci.doFinal(raw);
+        } catch (Exception e) {
+            if (raw.length % 16 != 0) throw new Exception("Görüntü alınamadı");
+            javax.crypto.Cipher ci = javax.crypto.Cipher.getInstance("AES/CBC/NoPadding");
+            ci.init(javax.crypto.Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"), new javax.crypto.spec.IvParameterSpec(iv));
+            return ci.doFinal(raw);
+        }
+    }
+
     public JSONArray deviceList() throws Exception {
         JSONObject j = api("/home/device_list", "{\"getVirtualModel\":false,\"getHuamiDevices\":0}");
         JSONObject res = j.optJSONObject("result");
